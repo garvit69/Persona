@@ -1,48 +1,208 @@
-#include <iostream>
-using namespace std;
+Task: Implement Kafka Consumer Dark Deployment Support for OpenShift (OCP)
 
-string caesar_cipher(string plain_text, int shift_key) {
-    string cipher_text = "";
-    for (char& c : plain_text) {
-        if (isalpha(c)) {
-            // Determine the case (uppercase or lowercase) of the character
-            char base = isupper(c) ? 'A' : 'a';
+Background
 
-            // Shift the character by the key
-            char shifted_char = (c - base + shift_key) % 26 + base;
-            cipher_text += shifted_char;
-        } else {
-            cipher_text += c;
-        }
-    }
+We have an existing Spring Boot application that consumes events from Kafka topics and processes them by storing the consumed events in a database.
 
-    return cipher_text;
-}
+The same application is deployed in two environments:
 
-string caesar_decipher(string cipher_text, int shift_key) {
-    return caesar_cipher(cipher_text, 26 - shift_key);
-}
+1. VM deployment: The application runs as a standalone executable JAR.
+2. OpenShift (OCP) deployment: The application runs as a containerised application.
 
-int main() {
-    string plain_text, cipher_text, deciphered_text;
-    int shift_key;
+Both deployments use:
 
-    cout << "Enter the plaintext: ";
-    getline(cin, plain_text);
+* The same Kafka cluster.
+* The same Kafka topics.
+* The same consumer group ID.
+* The same event consumption and database persistence logic.
 
-    cout << "Enter the shifting key (a number between 1 and 25): ";
-    cin >> shift_key;
+The objective is to introduce a dark deployment capability for the OpenShift deployment.
 
-    if (shift_key < 1 || shift_key > 25) {
-        cout << "Invalid shifting key. Please enter a number between 1 and 25." << endl;
-        return 1;
-    }
+Expected Behaviour
 
-    cipher_text = caesar_cipher(plain_text, shift_key);
-    cout << "Ciphertext: " << cipher_text << endl;
+During the initial OpenShift deployment:
 
-    deciphered_text = caesar_decipher(cipher_text, shift_key);
-    cout << "Deciphered plaintext: " << deciphered_text << endl;
+* The application should start successfully in OCP.
+* All existing application functionality should remain operational.
+* Kafka listeners must NOT automatically start consuming messages.
+* The VM deployment must continue consuming messages normally.
+* The OCP deployment must remain inactive from a Kafka consumption perspective.
 
-    return 0;
-}
+At a later stage, we will stop the VM consumers and enable Kafka consumption in OCP as part of the migration cutover.
+
+Important: Do not change the existing consumer group ID or introduce a separate consumer group for OCP. Both deployments must continue using the same consumer group ID.
+
+Existing Implementation
+
+The application uses Spring Kafka’s @KafkaListener annotation.
+
+The annotation contains the following attributes:
+
+* topics: Retrieved through an event configuration class, using getTopicsToListen().
+* id: Retrieved from application properties through getKafkaListenerId().
+* groupId: Retrieved from application properties through getConsumerGroupId().
+* containerFactory: Uses an existing custom Kafka listener container factory.
+* autoStartup: Controlled through a configurable property/flag.
+
+Kafka consumer properties are assembled through an existing getConsumerProperties() method.
+
+Required Changes
+
+1. Dark Deployment Flag
+
+Inspect the existing autoStartup implementation.
+
+Ensure that Kafka listener startup can be controlled through an environment-specific configuration property.
+
+Expected configuration:
+
+* VM: Listener enabled (true).
+* OCP: Listener disabled (false).
+
+Use the existing implementation wherever possible. Avoid introducing duplicate or unnecessary flags.
+
+The application must still start normally when Kafka listeners are disabled.
+
+2. Distinct Kafka Client IDs
+
+We want to distinguish VM and OCP Kafka consumers when inspecting consumer group membership in Confluent.
+
+Inspect the existing getConsumerProperties() method and determine how the Kafka consumer properties are constructed.
+
+Introduce an environment-specific Kafka client ID using:
+
+ConsumerConfig.CLIENT_ID_CONFIG
+
+Expected values:
+
+* VM: A client ID identifying the VM deployment.
+* OCP: A client ID identifying the OCP deployment.
+
+For example:
+
+* myapp-vm
+* myapp-ocp
+
+Use the application’s existing configuration conventions and environment-specific properties.
+
+Important distinctions:
+
+* Keep group.id unchanged across both environments.
+* Do not change the existing @KafkaListener annotation id just to distinguish deployments.
+* Do not change topics or consumption logic.
+* Do not introduce separate consumer groups.
+* Ensure the configured client ID actually reaches the Kafka consumers created by the existing ConsumerFactory.
+
+If the application uses consumer concurrency, account for Spring Kafka’s client ID suffixing behaviour.
+
+3. Startup Logging
+
+Add a clear startup log indicating:
+
+* Active Spring profile/environment.
+* Kafka listener auto-startup setting.
+* Whether Kafka consumption is enabled or disabled.
+* Configured Kafka client ID, where appropriate.
+
+The log must be generated during application startup, independently of message consumption.
+
+Do not rely exclusively on logs inside the message consumption method because those logs cannot confirm that a listener is inactive when no messages are consumed.
+
+4. Health Indicator
+
+We have already considered exposing the dark deployment flag through the application’s health indicator.
+
+Inspect the existing health indicator implementation.
+
+If appropriate, expose the Kafka listener enabled/disabled state so that the deployment’s status can be verified through the health endpoint.
+
+Do not unnecessarily modify the application’s overall health status or make a healthy application appear unhealthy simply because Kafka consumption is intentionally disabled during dark deployment.
+
+5. Consumption Logging for Splunk
+
+Inspect the existing Kafka consumption logic.
+
+Ensure that logs generated after successful message consumption contain sufficient environment identification to distinguish VM and OCP instances.
+
+We intend to use Splunk to verify that messages are being consumed by VM instances only during the initial dark deployment phase.
+
+Avoid excessive logging or changes to business processing logic.
+
+Validation and Acceptance Criteria
+
+After implementation, the following conditions must hold.
+
+Scenario 1: Initial Dark Deployment
+
+Deploy the application to OCP with Kafka listener auto-startup disabled.
+
+Expected results:
+
+1. OCP application starts successfully.
+2. Startup logs clearly indicate that Kafka listeners are disabled.
+3. Health endpoint exposes the configured listener state.
+4. OCP does not consume Kafka messages.
+5. VM continues consuming Kafka messages normally.
+6. Splunk shows consumption logs from VM instances only.
+7. Confluent consumer group inspection shows active VM consumers only, with no active OCP consumers.
+
+Scenario 2: Future Cutover
+
+This is for verification and documentation only; do not execute the migration.
+
+Expected sequence:
+
+1. Stop the VM Kafka consumers/application.
+2. Enable Kafka listener auto-startup in OCP.
+3. Restart or otherwise activate the OCP listeners using the application’s supported configuration mechanism.
+4. Verify OCP consumers join the existing consumer group.
+5. Verify messages are consumed and persisted successfully in the database.
+
+Technical Constraints
+
+* Preserve existing business logic.
+* Preserve existing Kafka topic configuration.
+* Preserve the existing consumer group ID.
+* Preserve the existing listener ID unless a technical reason requires otherwise.
+* Avoid unnecessary refactoring.
+* Follow existing coding standards and configuration patterns.
+* Do not introduce hardcoded environment-specific values into Java code if configuration properties can be used.
+* Do not introduce additional dependencies.
+* Ensure existing unit and integration tests continue passing.
+
+Testing Requirements
+
+Please add or update tests to verify:
+
+1. VM configuration enables listener startup.
+2. OCP configuration disables listener startup.
+3. VM and OCP use distinct Kafka client IDs.
+4. Both environments retain the same consumer group ID.
+5. Kafka listener containers remain stopped when auto-startup is disabled.
+6. Startup logging and health indicator correctly expose the listener state.
+
+Instructions to the Coding Agent
+
+Before making changes:
+
+1. Inspect the existing Kafka listener annotations.
+2. Trace the custom Kafka listener container factory.
+3. Trace the ConsumerFactory and getConsumerProperties() implementation.
+4. Identify how Spring profiles and environment-specific properties are currently managed.
+5. Identify the existing health indicator and consumption logging implementation.
+
+Then implement the smallest possible changes.
+
+Do not assume the architecture based on this description alone. Verify the actual code paths before modifying anything.
+
+After implementation, provide:
+
+* Files modified.
+* Explanation of each change.
+* Configuration properties added or updated.
+* Any assumptions made.
+* Tests added or updated.
+* Test execution results.
+* Any potential risks or deployment considerations.
+
+Do not modify production deployment configuration or perform the actual cutover. This task is strictly to implement and validate dark deployment support.
